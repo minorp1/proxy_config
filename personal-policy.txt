@@ -1,0 +1,68 @@
+FlClash 自用策略 v7 · 2026-12-07
+
+场景目标
+
+个人设备使用完整海外代理名单。其余落入 MATCH 的站点优先直连，直连建连失败后只让当前目标走代理。国内和私有地址直连。
+
+实现策略
+
+POLICY = 'personal'。先匹配私有域名和地址、中国大陆域名，再依次匹配严管组、普通海外代理名单、中国大陆 IP 和 MATCH。下列是普通海外代理名单。
+
+DOMAIN,cloudflare-dns.com,🛫 一倍出海
+GEOSITE,google,🛫 一倍出海
+GEOSITE,openai,🛫 一倍出海
+DOMAIN,registry.npmjs.org,🛫 一倍出海
+GEOSITE,github,🛫 一倍出海
+GEOSITE,apple,🛫 一倍出海
+DOMAIN-SUFFIX,hcaptcha.com,🛫 一倍出海
+DOMAIN-SUFFIX,paypal.com,🛫 一倍出海
+DOMAIN-SUFFIX,paypalobjects.com,🛫 一倍出海
+DOMAIN-SUFFIX,ipinfo.io,🛫 一倍出海
+DOMAIN-SUFFIX,ipapi.co,🛫 一倍出海
+DOMAIN-SUFFIX,icanhazip.com,🛫 一倍出海
+DOMAIN-SUFFIX,ipip.net,🛫 一倍出海
+
+- 当前基线 MATCH,🛫 一倍出海。可选的 Apple 直连省流量项尚未开启。
+- 待实现的接入方式 首版在 macOS 自用电脑上验证。让 personal 的 MATCH 进入一个仅监听 127.0.0.1 的本地 SOCKS 服务。它按目标主机和端口先尝试 TCP 直连，在传送应用数据前遇到建连失败时，经独立的 mihomo 本地入口再建连一次。该入口固定指向 🛫 一倍出海，绕过主规则的 MATCH，避免请求回到同一个 SOCKS 服务。白名单、国内及私有直连规则仍由原有规则先处理。
+- 目标解析 按下方的 DNS 配置维持分流。直连拨号使用解析后的真实地址；fake-ip 由 mihomo 还原为目标域名。代理路径在有域名时传递原目标域名。字面 IP 则按该 IP 和端口处理。
+
+• 直连在时限内成功。使用直连，将应用数据交给已建立的连接。直连稍慢也适用。
+• 同一域名有多个候选地址。在同一可配置的直连时间预算内尝试可用 IPv4／IPv6 地址。任一地址建连成功即用直连。
+• 直连被拒绝、无路由、建连阶段被重置或超时。只对当前目标经 🛫 一倍出海 再建连一次。直连超时的站点首次访问需等待这段预算。
+• 代理也失败，或本地 SOCKS 服务／专用入口不可用。返回连接错误，日志区分直连失败、代理失败和本地服务不可用。同一次连接到此结束。
+• DNS 返回域名不存在、没有可用地址、超时或解析器故障。按现有 DNS 策略处理并保留错误。若以后支持在代理端独立重新解析，单独定义触发条件。
+• TCP 成功后，TLS 握手超时、被重置或出现证书错误。首版交给客户端处理。证书错误保留原有安全校验。
+• 收到 HTTP 响应或页面挑战。保留响应。包括重定向、登录页、验证码、403、404、429、451 和 5xx。跟随重定向产生的新目标独立匹配规则。
+• 页面有多个域名或端口。主站、图片、脚本、API 等连接各自匹配。一个目标走代理时，另一个可直连目标仍走直连。
+• 请求已发出后断流、下载中断或 WebSocket 断开。客户端决定是否重连或续传，回退服务不自动重放已发出的请求。
+• HTTP/3（QUIC）、其他 UDP，或流量没有进入 FlClash。首版只覆盖进入 FlClash 的 TCP。客户端改用经 FlClash 转发的 TCP 时再应用本策略。
+• 同一目标换了网络，或原先失败的直连恢复。后续新建连接可以重新尝试直连。若为减少等待而启用短期缓存，按网络、目标主机和端口记录，换网或到期后重新探测。已有连接不迁移。
+
+- 实现约束 mihomo 内置 fallback 按固定健康检查 URL 选出口。逐站点处理由本地服务根据实际目标的 TCP 建连结果执行。接入后须验证 DNS 路径、目标名传递以及专用入口没有路由循环。参考 mihomo 回退实现 https://github.com/MetaCubeX/mihomo/blob/Meta/adapter/outboundgroup/fallback.go、SOCKS 出站 https://wiki.metacubex.one/en/config/proxies/socks/ 和专用入口 https://wiki.metacubex.one/en/config/inbound/listeners/。
+- 验收 在同一网络选两个确认落入 MATCH 的测试目标。A 直连成功，日志显示 DIRECT。B 直连建连失败但经 🛫 一倍出海 成功，日志显示两个步骤和失败原因。B 使用代理期间重连 A，A 仍走直连。另验两条路径都失败时返回错误、可用 IPv4／IPv6 候选仍优先直连、严管节点不可用时 Claude 请求失败且没有 DIRECT 尝试。复测国内直连及普通海外白名单。完成后才标记已实现。
+
+直连规则和代理组
+
+共用直连规则依序为 GEOSITE,private,DIRECT、GEOIP,private,DIRECT,no-resolve、GEOSITE,cn,DIRECT。严管与普通代理名单之后使用 GEOIP,CN,DIRECT，再处理 MATCH。
+
+🔐 AI严管 为 select 手动选组，成员只允许台湾节点，组内无 DIRECT。探针为 https://claude.com/cdn-cgi/trace，间隔 300 秒，仅显示存活和延迟。没有台湾节点时拒绝加载。以下域名按 DOMAIN-SUFFIX 匹配到该组。
+
+claude.ai
+claude.com
+claudeusercontent.com
+anthropic.com
+ippure.com
+net.coffee
+
+🛫 一倍出海 为两级 url-test，外层和子组探针为 https://www.gstatic.com/generate_204，tolerance = 100 ms，interval = 300 s，lazy = false。子组仅允许香港、台湾、韩国、日本的 1 倍率真实节点，不含 DIRECT。无合格节点时拒绝加载。主组成员以如下子组名逐字符匹配。
+
+1x-🇭🇰 香港
+1x-🇹🇼 台湾
+1x-🇰🇷 韩国
+1x-🇯🇵 日本
+
+DNS 使用 fake-ip（198.18.0.1/16）和 respect-rules = true。geosite:cn,private 使用 223.5.5.5 和 119.29.29.29，cloudflare-dns.com 用 223.5.5.5 做引导解析。默认上游为 https://cloudflare-dns.com/dns-query#RULES，经 🛫 一倍出海。清除 DNS fallback 和 fallback-filter，保留 Cloudflare 域名的明确代理规则。
+
+执行方式
+
+这是 FlClash／mihomo 的策略规格。读取后检查本机系统、FlClash 内核及订阅节点，按本机条件生成或更新 JavaScript override。入口为 function main(config) { ...; return config; }。只读取文档并不会启动部署。当前 v5 的 personal 兜底直接走 🛫 一倍出海。逐站点回退属于 v7 待实现功能，只有完成上述实测才可报告已实现。
